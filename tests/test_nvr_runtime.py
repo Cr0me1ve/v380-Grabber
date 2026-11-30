@@ -14,6 +14,7 @@ import nvr_config
 import nvr_runtime
 import nvr_worker
 from runtime import source_selector
+from telegram_controls import RENEW_LOGIN
 
 
 class RuntimeConfigurationTests(unittest.TestCase):
@@ -92,6 +93,35 @@ class RuntimeConfigurationTests(unittest.TestCase):
         for name, value in rejected:
             with self.subTest(name=name, value=value), self.assertRaises(ValueError):
                 nvr_config.validate_setting(name, value)
+
+
+class LoginNoticeTests(unittest.TestCase):
+    def test_confirmed_session_rejection_queues_and_delivers_one_renew_button(self):
+        with tempfile.TemporaryDirectory() as temp:
+            messages = Path(temp)
+            stopped = threading.Event()
+            state = {"announced": True}  # An earlier notice reported a generic outage.
+            health = {"login_required": True, "reason": "V380 rejected the saved account session"}
+
+            def acknowledge(*args):
+                stopped.set()
+
+            with (
+                patch.object(nvr_worker, "MESSAGES", messages),
+                patch.object(nvr_worker, "C", {"chat_id": 100}),
+                patch.object(nvr_worker, "STOP", stopped),
+                patch.object(nvr_worker, "api", side_effect=acknowledge) as send,
+            ):
+                nvr_worker.notify_outage(health, state)
+                nvr_worker.notify_outage(health, state)
+                self.assertEqual(len(list(messages.glob("*.json"))), 1)
+                nvr_worker.messages_loop()
+
+            send.assert_called_once()
+            payload = send.call_args.args[1]
+            self.assertEqual(payload["chat_id"], 100)
+            self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"], RENEW_LOGIN)
+            self.assertFalse(list(messages.glob("*.json")))
 
 
 class DurableMotionQueueTests(unittest.TestCase):

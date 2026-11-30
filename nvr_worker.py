@@ -4,6 +4,7 @@ import datetime,json,os,subprocess,time,urllib.request,urllib.error,uuid,threadi
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from runtime.queue_movie import MOVIE_PATH
+from telegram_controls import login_keyboard
 SPOOL=STATE=MESSAGES=STATUS_FILE=None
 RUNTIME=None
 C={}
@@ -194,8 +195,10 @@ import socket
 # Paths are initialized by configure().
 MONITOR_CACHE={};CACHE_LOCK=threading.Lock()
 RECOVERED={}
-def enqueue_message(text):
- u=uuid.uuid4().hex;save(MESSAGES/(str(time.time_ns())+'-'+u+'.json'),{'text':text,'created':time.time()})
+def enqueue_message(text, reply_markup=None):
+ message={'text':text,'created':time.time()}
+ if reply_markup is not None:message['reply_markup']=reply_markup
+ u=uuid.uuid4().hex;save(MESSAGES/(str(time.time_ns())+'-'+u+'.json'),message)
 def inspect_container(name):
  r=subprocess.run(['docker','inspect',name],capture_output=True,text=True,timeout=5,check=True)
  d=json.loads(r.stdout)[0];return d['State']['Running'],d['NetworkSettings']['Networks'].get('v380-camera',{}).get('IPAddress')
@@ -330,6 +333,15 @@ def connection_diagnostics(d):
   path.chmod(0o600)
  except OSError:pass
 
+def notify_outage(d,state):
+ if d.get('login_required') and not state.get('login_announced'):
+  enqueue_message('❌ V380 rejected the saved account session. Renew the sign-in to restore recording.',
+                  reply_markup=login_keyboard(renew=True))
+  state.update(announced=True,login_announced=True)
+ elif not state.get('announced'):
+  enqueue_message('❌ Camera video was interrupted. '+d['reason']+'. Automatic recovery is running.')
+  state['announced']=True
+
 def monitor_loop():
  global MONITOR_CACHE
  state=safe_json(STATUS_FILE,{'last_ok':0,'outage_since':0,'announced':False})
@@ -353,12 +365,7 @@ def monitor_loop():
     stable=0
     if not state.get('outage_since'):state['outage_since']=now
     if now-state['outage_since']>=15 and RUNTIME.settings()['outage_alerts']:
-     if d.get('login_required') and not state.get('login_announced'):
-      enqueue_message('❌ V380 rejected the saved account session. Send /login 1 and approve the QR sign-in in the V380 app to restore recording.')
-      state.update(announced=True,login_announced=True)
-     elif not state.get('announced'):
-      enqueue_message('❌ Camera video was interrupted. '+d['reason']+'. Automatic recovery is running.')
-      state['announced']=True
+     notify_outage(d,state)
    save(STATUS_FILE,state)
   except Exception as e:log('Monitor retry: '+type(e).__name__)
   STOP.wait(5)
@@ -369,7 +376,9 @@ def messages_loop():
    try:
     d=json.loads(p.read_text())
     if time.time()<d.get('next_try',0):continue
-    api('sendMessage',{'chat_id':C['chat_id'],'text':d['text']});log('Status notification delivered: '+d['text']);p.unlink(missing_ok=True)
+    fields={'chat_id':C['chat_id'],'text':d['text']}
+    if 'reply_markup' in d:fields['reply_markup']=d['reply_markup']
+    api('sendMessage',fields);log('Status notification delivered: '+d['text']);p.unlink(missing_ok=True)
    except ValueError:
     p.rename(p.with_suffix('.corrupt'));log('Quarantined malformed status message')
    except Exception:
@@ -380,7 +389,7 @@ def ping(chat):
  d=probe();ok=d.get('camera') and d.get('motion')
  pending=sum(1 for p in SPOOL.glob('*.json') if len(p.stem)==32 and not safe_json(p,{'done':True}).get('done'))
  text=('✅ Camera is online; video frames are advancing.\nMotion recording is enabled.' if ok else '❌ Video is unavailable. '+d['reason']+'.\n'+
-       ('Send /login 1 and approve the QR sign-in in the V380 app.' if d.get('login_required') else 'Automatic recovery is running.'))
+       ('Renew the sign-in to restore recording.' if d.get('login_required') else 'Automatic recovery is running.'))
  if ok and not d.get('recording'):text=text.replace('Motion recording is enabled.','Motion recording is disabled.')
  if d.get('age') is not None:text+='\nLast camera frame: '+str(round(d['age'],1))+' seconds ago.'
  receivers=d.get('source_state',{}).get('backends',[]);live=sum(bool(x.get('eligible')) for x in receivers)
@@ -392,4 +401,6 @@ def ping(chat):
    p=STATE/'ping.jpg';p.write_bytes(image);p.chmod(0o600)
    api('sendPhoto',{'chat_id':chat,'caption':text},photo=p);return
   except Exception:text='❌ Could not fetch a verified camera frame. Automatic recovery is running.'
- api('sendMessage',{'chat_id':chat,'text':text})
+ fields={'chat_id':chat,'text':text}
+ if d.get('login_required'):fields['reply_markup']=login_keyboard(renew=True)
+ api('sendMessage',fields)

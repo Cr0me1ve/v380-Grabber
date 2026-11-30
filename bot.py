@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from auth_backend import AccountBackendError, AuthorizationBackend, BootstrapValidationError
+from telegram_controls import RENEW_LOGIN, START_LOGIN, login_keyboard
 
 
 MAX_CAMERAS = 1
@@ -244,7 +245,7 @@ class TelegramAPI:
     def get_updates(self, offset: int) -> list[dict[str, Any]]:
         result = self._json_call(
             "getUpdates",
-            {"offset": offset, "timeout": LONG_POLL_SECONDS, "allowed_updates": ["message"]},
+            {"offset": offset, "timeout": LONG_POLL_SECONDS, "allowed_updates": ["message", "callback_query"]},
         )
         return result if isinstance(result, list) else []
 
@@ -261,6 +262,17 @@ class TelegramAPI:
         elif menu:
             payload["reply_markup"] = MENU
         self._json_call("sendMessage", payload)
+
+    def answer_callback(self, query_id: str, text: str | None = None) -> None:
+        payload = {"callback_query_id": query_id}
+        if text:
+            payload["text"] = text
+        self._json_call("answerCallbackQuery", payload)
+
+    def clear_inline_keyboard(self, chat_id: int, message_id: int) -> None:
+        self._json_call("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []},
+        })
 
     def send_photo(self, chat_id: int, image: bytes, caption: str) -> dict[str, Any]:
         boundary = "----v380grabber" + secrets.token_hex(16)
@@ -410,6 +422,10 @@ class V380Bot:
             return False
 
     def handle_update(self, update: dict[str, Any]) -> None:
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            self._handle_callback(callback)
+            return
         message = update.get("message")
         if not isinstance(message, dict):
             return
@@ -443,6 +459,58 @@ class V380Bot:
                     self.api.delete_message(chat_id, message_id)
                 except BotError:
                     pass
+
+    def _handle_callback(self, query: dict[str, Any]) -> None:
+        message = query.get("message")
+        sender = query.get("from")
+        owner = self.store.owner
+        if not owner or not isinstance(message, dict) or not isinstance(sender, dict):
+            return
+        chat = message.get("chat")
+        if not isinstance(chat, dict):
+            return
+        private = self._private_message({"chat": chat, "from": sender})
+        if private != (owner.get("chat_id"), owner.get("user_id")):
+            return
+        chat_id, _ = private
+        query_id, action = query.get("id"), query.get("data")
+        if not isinstance(query_id, str) or not isinstance(action, str):
+            return
+
+        def answer(text=None):
+            try:
+                self.api.answer_callback(query_id, text)
+            except BotError:
+                pass
+
+        if action in (START_LOGIN, RENEW_LOGIN):
+            answer()
+            self._handle_text(chat_id, "/login 1" if self.store.cameras else "/login")
+            return
+
+        choice = re.fullmatch(r"v380:choose:([0-9a-f]{16}):([0-9]{1,2}|cancel)", action)
+        if not choice:
+            answer()
+            return
+        selection_id, value = choice.groups()
+        with self.qr_lock:
+            pending = self.qr_pending.get(chat_id)
+            current = pending and pending.get("selection_id") == selection_id
+        if not current:
+            answer("This camera picker has expired.")
+        else:
+            answer()
+            if value == "cancel":
+                self._cancel_login(chat_id)
+                self._send(chat_id, "V380 sign-in canceled.", menu=True)
+            elif not self._select_qr_camera(chat_id, value):
+                return  # Keep the buttons if the owner can retry the selection.
+        message_id = message.get("message_id")
+        if isinstance(message_id, int):
+            try:
+                self.api.clear_inline_keyboard(chat_id, message_id)
+            except BotError:
+                pass
 
     def _handle_unpaired(self, chat_id: int, user_id: int, text: str) -> None:
         if text == "/start" or text == "/help":
@@ -542,7 +610,8 @@ class V380Bot:
                 if target_slot and not any(camera.get("slot") == target_slot for camera in self.store.cameras):
                     self._send(chat_id, f"Camera slot {target_slot} is not configured. Use /login to add a camera.")
                 elif target_slot is None and len(self.store.cameras) >= MAX_CAMERAS:
-                    self._send(chat_id, "A camera is already configured. Use /login 1 to replace or refresh it. Use /login 1 or /login 2 to refresh one, or remove a camera first.")
+                    self._send(chat_id, "A camera is already configured. Renew its V380 sign-in?",
+                               reply_markup=login_keyboard(renew=True))
                 else:
                     self._start_qr_login(chat_id, target_slot)
         elif command == "/select":
@@ -728,31 +797,33 @@ class V380Bot:
                     if not choices:
                         self._send(chat_id, "V380 login succeeded, but no compatible camera was returned for this account.")
                         return
-                    with self.qr_lock:
-                        if cancel.is_set():
-                            return
-                        self.qr_pending[chat_id] = {"token": token, "cameras": choices, "target_slot": target_slot}
+                    selection_id = secrets.token_hex(8)
+                    visible = choices[:20]
                     rows = []
-                    lines = ["V380 login approved. Reply with the camera number or tap its button:"]
-                    more_cameras = len(choices) > 20
-                    choices = choices[:20]
-                    for index, device in enumerate(choices, start=1):
+                    for index, device in enumerate(visible, start=1):
                         label = device["name"]
                         if device["model"]:
                             label += " — " + device["model"]
-                        lines.append(f"{index}. {label}")
-                        rows.append([{"text": f"Select camera {index}"}])
-                    if more_cameras:
-                        lines.append("Only the first 20 cameras are shown.")
-                    rows.append([{"text": "Cancel"}])
+                        rows.append([{"text": label, "callback_data": f"v380:choose:{selection_id}:{index}"}])
+                    rows.append([{"text": "Cancel", "callback_data": f"v380:choose:{selection_id}:cancel"}])
+                    with self.qr_lock:
+                        if cancel.is_set():
+                            return
+                        self.qr_pending[chat_id] = {
+                            "token": token, "cameras": visible, "target_slot": target_slot,
+                            "selection_id": selection_id,
+                        }
+                    text = "V380 sign-in approved. Tap your camera below."
+                    if len(choices) > len(visible):
+                        text += "\nOnly the first 20 cameras are shown."
                     self._send(
                         chat_id,
-                        "\n".join(lines),
-                        reply_markup={"keyboard": rows, "resize_keyboard": True, "one_time_keyboard": True},
+                        text,
+                        reply_markup={"inline_keyboard": rows},
                     )
                     return
                 if state == "expired":
-                    self._send(chat_id, "The V380 login QR expired. Send /login to try again.")
+                    self._send(chat_id, "The V380 QR code expired.", reply_markup=login_keyboard(renew=target_slot is not None))
                     return
                 if state not in ("pending", "scanned"):
                     raise AccountBackendError("The V380 login service returned an unexpected state.")
@@ -762,7 +833,7 @@ class V380Bot:
                     last_notice = state
                 cancel.wait(QR_POLL_INTERVAL_SECONDS)
             if not cancel.is_set():
-                self._send(chat_id, "The V380 login QR timed out. Send /login to try again.")
+                self._send(chat_id, "The V380 QR code timed out.", reply_markup=login_keyboard(renew=target_slot is not None))
         except AccountBackendError as exc:
             self._send(chat_id, f"V380 login could not continue: {exc}")
         except BotError as exc:
@@ -779,7 +850,7 @@ class V380Bot:
                 if self.qr_events.get(chat_id) is cancel:
                     self.qr_events.pop(chat_id, None)
 
-    def _select_qr_camera(self, chat_id: int, argument: str) -> None:
+    def _select_qr_camera(self, chat_id: int, argument: str) -> bool:
         try:
             index = int(argument)
         except (TypeError, ValueError):
@@ -788,7 +859,7 @@ class V380Bot:
             pending = self.qr_pending.get(chat_id)
         if not pending or not 1 <= index <= len(pending.get("cameras", [])):
             self._send(chat_id, "There is no pending V380 camera selection. Send /login to start again.")
-            return
+            return False
         camera = pending["cameras"][index - 1]
         token = pending["token"]
         try:
@@ -796,18 +867,19 @@ class V380Bot:
             config = self.auth_backend.import_bootstrap(json.dumps(raw_config).encode("utf-8"))
         except BootstrapValidationError as exc:
             self._send(chat_id, "The selected camera bootstrap failed validation for: " + ", ".join(exc.fields) + ".")
-            return
+            return False
         except AccountBackendError as exc:
             self._send(chat_id, f"V380 could not prepare this camera: {exc}")
-            return
+            return False
         except Exception:
             self._send(chat_id, "V380 could not prepare this camera. The account token was not saved.")
-            return
+            return False
         with self.qr_lock:
             self.qr_pending.pop(chat_id, None)
         target_slot = pending.get("target_slot")
         action = "edit" if target_slot in (1, 2) else "add"
         self._commit_camera_config(chat_id, action, target_slot, config, source="V380 QR setup")
+        return True
 
     def _target_slots(self, argument: str) -> list[int]:
         if argument:

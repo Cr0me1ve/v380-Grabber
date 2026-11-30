@@ -13,6 +13,7 @@ from urllib.error import URLError
 
 from auth_backend import AuthorizationBackend, BootstrapValidationError, validate_bootstrap
 from bot import BotError, StateStore, TelegramAPI, V380Bot
+from telegram_controls import RENEW_LOGIN
 
 
 def valid_bootstrap() -> dict:
@@ -38,9 +39,19 @@ class FakeAPI:
         self.deleted: list[tuple[int, int]] = []
         self.documents: dict[str, bytes] = {}
         self.photos: list[tuple[int, bytes, str]] = []
+        self.markups: list[dict | None] = []
+        self.callbacks: list[tuple[str, str | None]] = []
+        self.cleared_keyboards: list[tuple[int, int]] = []
 
     def send_message(self, chat_id: int, text: str, menu: bool = False, reply_markup=None):
         self.messages.append((chat_id, text))
+        self.markups.append(reply_markup)
+
+    def answer_callback(self, query_id: str, text: str | None = None):
+        self.callbacks.append((query_id, text))
+
+    def clear_inline_keyboard(self, chat_id: int, message_id: int):
+        self.cleared_keyboards.append((chat_id, message_id))
 
     def send_photo(self, chat_id: int, image: bytes, caption: str):
         self.photos.append((chat_id, image, caption))
@@ -140,6 +151,14 @@ class FakeAuth(AuthorizationBackend):
 
 def update(message: dict) -> dict:
     return {"update_id": 1, "message": message}
+
+
+def callback(data: str, user_id: int = 100, chat_type: str = "private") -> dict:
+    return {"callback_query": {
+        "id": "example-query", "data": data, "from": {"id": user_id},
+        "message": {"chat": {"type": chat_type, "id": 100}, "message_id": 901,
+                    "from": {"id": 999, "is_bot": True}},
+    }}
 
 
 def private_message(text: str = "", message_id: int = 1, chat_id: int = 100, user_id: int = 100, document=None) -> dict:
@@ -292,6 +311,7 @@ class PairingAndBotTests(unittest.TestCase):
         self.assertNotIn("17", response)
 
     def test_qr_login_selects_camera_without_sending_or_persisting_account_token_in_state(self):
+        self.store.claim_owner(self.store.issue_claim(), 100, 100)
         auth = FakeAuth()
         bot = V380Bot(self.store, self.api, self.manager, auth)
         cancel = threading.Event()
@@ -303,13 +323,44 @@ class PairingAndBotTests(unittest.TestCase):
         self.assertNotIn(auth.token, self.store.state_path.read_text())
         self.assertFalse(any(auth.token in text for _, text in self.api.messages))
 
-        bot._handle_text(100, "Select camera 1")
+        picker = self.api.markups[-1]["inline_keyboard"]
+        self.assertEqual(picker[0][0]["text"], "Entry — A2K1310S")
+        choice = picker[0][0]["callback_data"]
+        bot.handle_update(callback(choice, user_id=500))
+        bot.handle_update(callback(choice, chat_type="group"))
+        self.assertFalse(self.store.camera_config_path(1).exists())
+        self.assertFalse(self.api.callbacks)
+
+        bot.handle_update(callback(choice))
 
         saved = json.loads(self.store.camera_config_path(1).read_text())
         self.assertEqual(saved["token"], auth.token)
         self.assertEqual(self.manager.started, [1])
         self.assertNotIn(auth.token, self.store.state_path.read_text())
         self.assertNotIn(auth.token, "\n".join(text for _, text in self.api.messages))
+        self.assertEqual(self.api.callbacks, [("example-query", None)])
+        self.assertEqual(self.api.cleared_keyboards, [(100, 901)])
+
+    def test_old_picker_cannot_select_from_a_new_qr_login(self):
+        self.store.claim_owner(self.store.issue_claim(), 100, 100)
+        bot = V380Bot(self.store, self.api, self.manager, FakeAuth())
+        with patch.object(V380Bot, "_qr_png", return_value=b"synthetic-png"):
+            bot._qr_login_worker(100, threading.Event())
+            old_choice = self.api.markups[-1]["inline_keyboard"][0][0]["callback_data"]
+            bot._qr_login_worker(100, threading.Event())
+
+        bot.handle_update(callback(old_choice))
+
+        self.assertFalse(self.store.camera_config_path(1).exists())
+        self.assertEqual(self.api.callbacks[-1], ("example-query", "This camera picker has expired."))
+        self.assertIn(100, bot.qr_pending)
+
+    def test_renew_button_starts_qr_for_the_configured_camera(self):
+        self.store.claim_owner(self.store.issue_claim(), 100, 100)
+        self.store.state["cameras"] = [{"slot": 1, "name": "Entry"}]
+        with patch.object(self.bot, "_start_qr_login") as start:
+            self.bot.handle_update(callback(RENEW_LOGIN))
+        start.assert_called_once_with(100, 1)
 
     def test_qr_login_can_refresh_an_existing_receiver_slot(self):
         auth = FakeAuth()
