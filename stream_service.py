@@ -2,7 +2,7 @@
 """Expose decoded camera frames to the existing redundant NVR selector."""
 import argparse,collections,http.server,json,logging,os,random,signal,socket,subprocess,threading,time,uuid
 from pathlib import Path
-from direct_client import Client
+from direct_client import CameraLoginRequired,Client
 LOG=logging.getLogger('v380-source')
 
 def detect_replica_index():
@@ -83,7 +83,8 @@ class Source:
    except Exception as e:
     if client:client.mark_failure()
     phase=client.phase if client else 'startup'
-    LOG.warning('Camera connection interrupted during %s: %s %s',phase,type(e).__name__,str(e)[:120]);self.invalidate('camera connection interrupted')
+    LOG.warning('Camera connection interrupted during %s: %s %s',phase,type(e).__name__,str(e)[:120])
+    self.invalidate('account login required' if isinstance(e,CameraLoginRequired) else 'camera connection interrupted')
    finally:
     if client:client.close()
     self.client=None
@@ -97,7 +98,8 @@ class Source:
     if reader:reader.join(timeout=3)
     self.decoder=None
    if time.monotonic()-beg>30:backoff=1
-   self.stop.wait(backoff+random.uniform(0,.6));backoff=min(backoff*2,5)
+   delay=30 if self.reason=='account login required' else backoff
+   self.stop.wait(delay+random.uniform(0,.6));backoff=min(backoff*2,5)
 class Handler(http.server.BaseHTTPRequestHandler):
  def setup(self):
   super().setup();self.connection.settimeout(5)

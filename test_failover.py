@@ -3,7 +3,8 @@ import base64,json,unittest
 from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
-from direct_client import Client,CloudAPIError,CloudHTTPError,CameraAPIError
+from account_auth import AccountSessionRejected
+from direct_client import Client,CloudAPIError,CloudHTTPError,CameraAPIError,CameraLoginRequired
 
 class FailoverTests(unittest.TestCase):
  def test_controller_falls_back_from_offline_and_remembers_success(self):
@@ -73,4 +74,19 @@ class FailoverTests(unittest.TestCase):
     for _ in range(2):
      with self.assertRaises(CameraAPIError):c.authorize()
   self.assertEqual(refresh.call_count,1)
+ def test_controller_error_requires_relogin_only_after_account_rejection(self):
+  c=Client({'token':'0'*64})
+  with patch.object(c,'_authorize_once',side_effect=CloudAPIError(1009)) as attempt:
+   with patch('account_auth.list_cameras',side_effect=AccountSessionRejected('Account API code 401')) as check:
+    for _ in range(2):
+     with self.assertRaises(CameraLoginRequired):c.authorize()
+   self.assertEqual(attempt.call_count,1)
+   check.assert_called_once_with('0'*64)
+ def test_missing_camera_with_valid_session_does_not_request_relogin(self):
+  c=Client({'token':'0'*64})
+  with patch.object(c,'_authorize_once',side_effect=CloudAPIError(1009)):
+   with patch('account_auth.list_cameras',return_value=[]) as check:
+    for _ in range(2):
+     with self.assertRaises(CloudAPIError):c.authorize()
+   check.assert_called_once()
 if __name__=='__main__':unittest.main()

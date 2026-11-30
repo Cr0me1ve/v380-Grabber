@@ -7,6 +7,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher,algorithms,modes
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
 LOG=logging.getLogger('v380-direct')
 class CloudHTTPError(RuntimeError):pass
+class CameraLoginRequired(RuntimeError):pass
 class CameraAPIError(RuntimeError):
  def __init__(self,code):self.code=code;super().__init__('Camera authorization code '+str(code))
 class CloudAPIError(RuntimeError):
@@ -92,15 +93,41 @@ class Client:
    raise RuntimeError('No controller could reach this camera')
   self.sid=tr['data']['sid'];self.key=private.exchange(X25519PublicKey.from_public_bytes(peer));LOG.info('Camera session authorized')
  def authorize(self):
+  if self.c.get('_session_rejected') and time.monotonic()<self.c.get('_account_check_after',0):
+   raise CameraLoginRequired('V380 account login required')
+  try:
+   self.authorize_with_current_key()
+  except CloudAPIError as error:
+   # The controller can report 1009 for a missing device as well. Confirm the
+   # account rejection separately before telling the owner to log in again.
+   if error.code==1009:self.check_account_session()
+   raise
+  self.c.pop('_session_rejected',None)
+  self.c.pop('_account_check_after',None)
+ def check_account_session(self):
+  if time.monotonic()<self.c.get('_account_check_after',0):return
+  from account_auth import AccountError,AccountSessionRejected,list_cameras
+  self.c['_account_check_after']=time.monotonic()+120
+  try:list_cameras(self.c['token'])
+  except AccountSessionRejected:
+   self.c['_session_rejected']=True
+   raise CameraLoginRequired('V380 account login required') from None
+  except AccountError:
+   pass  # A temporary account-service failure cannot establish session expiry.
+  self.c.pop('_session_rejected',None)
+ def authorize_with_current_key(self):
   try:self._authorize_once()
   except CameraAPIError as error:
    if error.code!=1103:raise
    now=time.monotonic()
    if now<self.c.get('_key_refresh_after',0):raise
    self.c['_key_refresh_after']=now+30
-   from account_auth import AccountError,refresh_public_key
+   from account_auth import AccountError,AccountSessionRejected,refresh_public_key
    LOG.info('Refreshing camera public key through the cloud API')
    try:self.c['device_public_key']=refresh_public_key(self.c['token'],self.c['device_id'])
+   except AccountSessionRejected:
+    self.c.update(_session_rejected=True,_account_check_after=time.monotonic()+120)
+    raise CameraLoginRequired('V380 account login required') from None
    except AccountError:
     self.c['_key_refresh_after']=time.monotonic()+8
     raise

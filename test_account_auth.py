@@ -21,4 +21,7 @@ class AccountTests(unittest.TestCase):
   with patch.object(auth,'_account_request',return_value={'result':10007,'error_code':10007,'data':{'access_token':'secret-value'}}):
    with self.assertRaises(auth.AccountError) as failure:auth.list_cameras('0'*64)
   self.assertNotIn('secret-value',str(failure.exception))
+ def test_unauthorized_device_list_identifies_a_rejected_session(self):
+  with patch.object(auth,'_account_request',return_value={'result':401,'error_code':401}):
+   with self.assertRaises(auth.AccountSessionRejected):auth.list_cameras('0'*64)
 if __name__=='__main__':unittest.main()

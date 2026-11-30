@@ -21,6 +21,10 @@ class AccountError(RuntimeError):
     """A sanitized account failure, with no token or raw response attached."""
 
 
+class AccountSessionRejected(AccountError):
+    """The account service declined the supplied session."""
+
+
 def _request(host, port, path, body, *, secure=False, form=False):
     connection = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(host, port, timeout=8)
     try:
@@ -29,6 +33,8 @@ def _request(host, port, path, body, *, secure=False, form=False):
         connection.request('POST', path, payload,
                            {'Content-Type': content_type, 'Connection': 'close'})
         response = connection.getresponse()
+        if response.status == 401:
+            raise AccountSessionRejected('Account HTTP status 401')
         if response.status != 200:
             raise AccountError('Account HTTP status ' + str(response.status))
         raw = response.read(512 * 1024 + 1)
@@ -77,6 +83,8 @@ def refresh_public_key(token, device_id):
 def _check(result):
     if result.get('result') != 0:
         code = result.get('error_code', result.get('result'))
+        if code == 401 or result.get('result') == 401:
+            raise AccountSessionRejected('Account API code 401')
         if not isinstance(code, int):
             code = 'unknown'
         raise AccountError('Account API code ' + str(code))

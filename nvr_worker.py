@@ -208,7 +208,12 @@ def probe():
   with urllib.request.urlopen('http://'+ip+':8081/health.json',timeout=3) as r:st=json.load(r)
   result['source_service_failed']=False;age=st['age'];result['age']=age;result['ip']=ip;result['source_state']=st
   if not st['healthy'] or age>12:
-   result['reason']={'camera timestamp absent':'No verified camera frame','camera timestamp frozen':'Camera clock stopped advancing','client overlay or wrong layout':'Camera frame is obstructed','camera starting':'Camera is connecting'}.get(st['reason'],'Camera frames are not advancing');return result
+   login_required=any(b.get('health_reachable') and b.get('reason')=='account login required'
+                      for b in st.get('backends',[]))
+   result['login_required']=login_required
+   result['reason']=('V380 rejected the saved account session' if login_required else
+    {'camera timestamp absent':'No verified camera frame','camera timestamp frozen':'Camera clock stopped advancing','client overlay or wrong layout':'Camera frame is obstructed','camera starting':'Camera is connecting'}.get(st['reason'],'Camera frames are not advancing'))
+   return result
   result['camera']=True
   running,_=inspect_container('v380-grabber-motioneye-1')
   if not running:result['reason']='MotionEye stopped';return result
@@ -343,13 +348,17 @@ def monitor_loop():
     if stable>=2:
      if state.get('announced') and RUNTIME.settings()['outage_alerts']:
       seconds=round(now-state['outage_since']);enqueue_message('✅ Camera video is available again. Motion recording is ready. Outage: '+str(seconds)+' seconds.')
-     state.update(last_ok=now,outage_since=0,announced=False)
+     state.update(last_ok=now,outage_since=0,announced=False,login_announced=False)
    else:
     stable=0
     if not state.get('outage_since'):state['outage_since']=now
-    if now-state['outage_since']>=15 and not state.get('announced') and RUNTIME.settings()['outage_alerts']:
-     enqueue_message('❌ Camera video was interrupted. '+d['reason']+'. Automatic recovery is running.')
-     state['announced']=True
+    if now-state['outage_since']>=15 and RUNTIME.settings()['outage_alerts']:
+     if d.get('login_required') and not state.get('login_announced'):
+      enqueue_message('❌ V380 rejected the saved account session. Send /login 1 and approve the QR sign-in in the V380 app to restore recording.')
+      state.update(announced=True,login_announced=True)
+     elif not state.get('announced'):
+      enqueue_message('❌ Camera video was interrupted. '+d['reason']+'. Automatic recovery is running.')
+      state['announced']=True
    save(STATUS_FILE,state)
   except Exception as e:log('Monitor retry: '+type(e).__name__)
   STOP.wait(5)
@@ -370,7 +379,8 @@ def messages_loop():
 def ping(chat):
  d=probe();ok=d.get('camera') and d.get('motion')
  pending=sum(1 for p in SPOOL.glob('*.json') if len(p.stem)==32 and not safe_json(p,{'done':True}).get('done'))
- text=('✅ Camera is online; video frames are advancing.\nMotion recording is enabled.' if ok else '❌ Video is unavailable. '+d['reason']+'.\nAutomatic recovery is running.')
+ text=('✅ Camera is online; video frames are advancing.\nMotion recording is enabled.' if ok else '❌ Video is unavailable. '+d['reason']+'.\n'+
+       ('Send /login 1 and approve the QR sign-in in the V380 app.' if d.get('login_required') else 'Automatic recovery is running.'))
  if ok and not d.get('recording'):text=text.replace('Motion recording is enabled.','Motion recording is disabled.')
  if d.get('age') is not None:text+='\nLast camera frame: '+str(round(d['age'],1))+' seconds ago.'
  receivers=d.get('source_state',{}).get('backends',[]);live=sum(bool(x.get('eligible')) for x in receivers)
