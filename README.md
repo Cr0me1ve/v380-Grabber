@@ -4,7 +4,7 @@ V380 Grabber is a self-hosted Telegram-managed receiver for one authorized V380 
 
 ## Install
 
-Install this private repository on the server in a path without spaces, such as `/opt/v380-grabber`. Create a Telegram bot with BotFather, then run:
+Clone the repository on your server in a path without spaces. Create a Telegram bot with BotFather, then run the installer from the checkout:
 
 ```sh
 sudo ./scripts/install.sh
@@ -12,7 +12,7 @@ sudo ./scripts/install.sh
 
 The installer prompts for the bot token without echoing it, saves it under `secrets/`, builds the Docker images, initializes private state under `data/`, installs and starts the `v380-grabber.service` host systemd unit, then prints a one-time owner claim code. In a private chat with the new bot, send `/claim CODE` with that code. It expires after 15 minutes and is stored only as a hash.
 
-Next, send `/login`. Scan the short-lived QR code with your authorized V380 app, approve the login, and select the camera. The bot keeps account credentials locally and does not send them in chat. If QR setup is unavailable for an account, `/add` can import an existing authorized bootstrap JSON instead.
+Next, choose **Login with V380 QR** in the bot menu. Scan the short-lived QR code with your authorized V380 app, approve the sign-in, and tap the camera's name below the confirmation message. The bot keeps account credentials locally. If V380 rejects the saved session, the outage notice includes a **Renew V380 sign-in** button to start the QR flow again. If QR setup is unavailable for an account, `/add` can import an existing authorized bootstrap JSON.
 
 Bot commands are accepted only from the paired owner in the same private chat. Group messages and other users are ignored. Claim messages, QR images, and uploaded bootstrap documents are deleted on a best-effort basis.
 
@@ -61,4 +61,4 @@ The camera-control stream uses V380's native cloud protocol, including `cloud.av
 
 Outbound network access to V380 and Telegram is required. The V380 dispatch service uses port 8001 and camera video relays use TCP port 32100. The installer does not change VPN or firewall settings.
 
-The bot token is stored under the ignored `secrets/` directory. Camera credentials, owner pairing, runtime settings, MotionEye configuration, logs, archives, and the durable queue are stored under the ignored `data/` directory. Do not add these files to Git or send them to anyone. The illustrative bootstrap file at [examples/bootstrap.example.json.example](examples/bootstrap.example.json.example) contains placeholders only and is not a working configuration.
+The bot token is stored under the ignored `secrets/` directory. Camera credentials, owner pairing, runtime settings, MotionEye configuration, logs, archives, and the durable queue are stored under the ignored `data/` directory. Keep both directories and the local `.env` file out of Git. Use the placeholder [bootstrap example](examples/bootstrap.example.json.example) as the configuration reference.
