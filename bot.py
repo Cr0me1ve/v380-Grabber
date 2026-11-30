@@ -464,6 +464,10 @@ class V380Bot:
         if not text:
             return
         selection = re.fullmatch(r"select camera\s+(\d{1,2})", text, re.IGNORECASE)
+        if selection is None:
+            with self.qr_lock:
+                if chat_id in self.qr_pending:
+                    selection = re.fullmatch(r"([0-9]{1,2})", text)
         mapped = f"/select {selection.group(1)}" if selection else MENU_ACTIONS.get(text.casefold(), text)
         parts = mapped.split(maxsplit=1)
         command = parts[0].split("@", 1)[0].casefold()
@@ -729,7 +733,7 @@ class V380Bot:
                             return
                         self.qr_pending[chat_id] = {"token": token, "cameras": choices, "target_slot": target_slot}
                     rows = []
-                    lines = ["V380 login approved. Select a camera to configure:"]
+                    lines = ["V380 login approved. Reply with the camera number or tap its button:"]
                     more_cameras = len(choices) > 20
                     choices = choices[:20]
                     for index, device in enumerate(choices, start=1):

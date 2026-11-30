@@ -322,7 +322,7 @@ class PairingAndBotTests(unittest.TestCase):
         with patch.object(V380Bot, "_qr_png", return_value=b"synthetic-png"):
             bot._qr_login_worker(100, threading.Event(), target_slot=1)
 
-        bot._handle_text(100, "Select camera 1")
+        bot._handle_text(100, "1")
 
         saved = json.loads(self.store.camera_config_path(1).read_text())
         self.assertEqual(saved["token"], auth.token)
