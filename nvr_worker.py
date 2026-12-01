@@ -211,11 +211,15 @@ def probe():
   with urllib.request.urlopen('http://'+ip+':8081/health.json',timeout=3) as r:st=json.load(r)
   result['source_service_failed']=False;age=st['age'];result['age']=age;result['ip']=ip;result['source_state']=st
   if not st['healthy'] or age>12:
-   login_required=any(b.get('health_reachable') and b.get('reason')=='account login required'
-                      for b in st.get('backends',[]))
+   failures={b.get('reason') for b in st.get('backends',[]) if b.get('health_reachable')}
+   login_required='account login required' in failures
    result['login_required']=login_required
-   result['reason']=('V380 rejected the saved account session' if login_required else
-    {'camera timestamp absent':'No verified camera frame','camera timestamp frozen':'Camera clock stopped advancing','client overlay or wrong layout':'Camera frame is obstructed','camera starting':'Camera is connecting'}.get(st['reason'],'Camera frames are not advancing'))
+   if login_required:result['reason']='V380 rejected the saved account session'
+   elif failures=={'camera controller unavailable'}:result['reason']='V380 could not open a camera session'
+   elif failures and failures<={'cloud relay unavailable','cloud relay delivered no video'}:
+    result['reason']='V380 video relays are not delivering frames'
+   else:
+    result['reason']={'camera timestamp absent':'No verified camera frame','camera timestamp frozen':'Camera clock stopped advancing','client overlay or wrong layout':'Camera frame is obstructed','camera starting':'Camera is connecting'}.get(st['reason'],'Camera frames are not advancing')
    return result
   result['camera']=True
   running,_=inspect_container('v380-grabber-motioneye-1')

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Authenticated V380 Neo cloud receiver, independent of Wine and the GUI."""
 import argparse,base64,hashlib,http.client,json,logging,os,secrets,socket,struct,time
+from collections import deque
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey,X25519PublicKey
 from cryptography.hazmat.primitives.ciphers import Cipher,algorithms,modes
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
 LOG=logging.getLogger('v380-direct')
+FIRST_FRAME_TIMEOUT=5
+STREAM_TIMEOUT=10
 class CloudHTTPError(RuntimeError):pass
 class CameraLoginRequired(RuntimeError):pass
 class CameraAPIError(RuntimeError):
@@ -14,9 +17,13 @@ class CloudAPIError(RuntimeError):
  def __init__(self,code):self.code=code;super().__init__('Cloud API code '+str(code))
 
 def compact(obj):return json.dumps(obj,separators=(',',':'),ensure_ascii=False).encode()
-def exact(sock,n):
+def exact(sock,n,deadline=None):
  out=bytearray()
  while len(out)<n:
+  if deadline is not None:
+   remaining=deadline-time.monotonic()
+   if remaining<=0:raise TimeoutError('No camera keyframe before the startup deadline')
+   sock.settimeout(remaining)
   chunk=sock.recv(n-len(out))
   if not chunk:raise EOFError('Camera transport closed')
   out.extend(chunk)
@@ -49,6 +56,7 @@ class Client:
  def __init__(self,config,replica_index=1):
   self.c=config;self.replica_index=replica_index;self.sock=None;self.key=None;self.sid=None
   self.counter=secrets.randbelow(256);self.active_relay=None;self.media_host=None;self.phase='controller'
+  self._startup_packets=deque()
  def post(self,host,port,path,obj,host_header=None):
   raw=compact(obj);stamp=str(obj['timestamp']).encode();first=hashlib.md5(raw+stamp).hexdigest()
   signature=hashlib.md5((first+self.c['signature_suffix']).encode()).hexdigest()
@@ -162,7 +170,7 @@ class Client:
   return answer
  def connect(self,relay):
   channel=self.allocate(relay);host=channel.get('app_trs_ip') or channel['trs_ip'];port=int(channel.get('app_trs_port') or channel['trs_port'])
-  self.sock=socket.create_connection((host,port),timeout=4);self.sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);self.sock.settimeout(10)
+  self.sock=socket.create_connection((host,port),timeout=4);self.sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);self.sock.settimeout(STREAM_TIMEOUT)
   hello=bytearray(1500);struct.pack_into('<III',hello,0,1100,self.c['device_id'],int(channel['channel_handle']));self.sock.sendall(hello);reply=exact(self.sock,64)
   cmd,code=struct.unpack_from('<II',reply)
   if cmd!=1101 or code!=1000:raise RuntimeError('Relay channel code '+str(code))
@@ -174,15 +182,18 @@ class Client:
   magic=0x00030990 if method==199056 else 0x38030818
   request=struct.pack('<IBBBBII',magic,0,2,self.sid&255,self.counter,0,len(body))+body
   outer=struct.pack('<II',1200,len(request))+bytes(56);self.sock.sendall(outer+request)
- def receive(self):
-  header=exact(self.sock,16);magic,chn,mode,sid,seq,res,n=struct.unpack('<IBBBBII',header)
+ def receive(self,deadline=None):
+  if self._startup_packets:return self._startup_packets.popleft()
+  header=exact(self.sock,16,deadline);magic,chn,mode,sid,seq,res,n=struct.unpack('<IBBBBII',header)
   if n>2*1024*1024:raise ValueError('Oversized camera frame')
-  body=exact(self.sock,n);kind=magic&0xfff
+  body=exact(self.sock,n,deadline);kind=magic&0xfff
   if kind==0x820:return 'media',decode_media(body,self.key)
   if mode==2:body=decrypt(body,self.key)
   try:return 'rpc',json.loads(body)
   except (UnicodeDecodeError,json.JSONDecodeError):return 'other',{'kind':kind,'bytes':n}
  def close(self):
+  self._startup_packets.clear()
+  self.active_relay=None;self.media_host=None
   if self.sock:
    try:self.sock.close()
    finally:self.sock=None
@@ -191,31 +202,65 @@ class Client:
   self.cool_down_relay(self.active_relay)
   LOG.info('Transport failed; temporarily preferring alternate relays')
  def cool_down_relay(self,relay):
-  identity=relay['ip']+':'+str(relay.get('tp',{}).get('call_port',80))
+  identity=self.relay_identity(relay)
   self.c.setdefault('_relay_cooldowns',{})[identity]=time.monotonic()+60
+ @staticmethod
+ def relay_identity(relay):
+  return relay['ip']+':'+str(relay.get('tp',{}).get('call_port',80))
  def relay_candidates(self):
   relays=self.c['relays']
   if not relays:return []
   offset=(self.replica_index-1)%len(relays)
   # Keep the dispatch order stable so replicas keep separate first choices.
   choices=relays[offset:]+relays[:offset]
-  cooldowns=self.c.get('_relay_cooldowns',{});now=time.monotonic()
+  cooldowns=self.c.get('_relay_cooldowns',{});verified=self.c.get('_verified_relays',set());now=time.monotonic()
   def rank(relay):
-   identity=relay['ip']+':'+str(relay.get('tp',{}).get('call_port',80));until=cooldowns.get(identity,0)
-   return (until>now,until if until>now else 0)
+   identity=self.relay_identity(relay);until=cooldowns.get(identity,0)
+   return (until>now,until if until>now else 0,identity not in verified)
   return sorted(choices,key=rank)
+ def subscribe(self,quality):
+  self.rpc(197122,{'up':{'quality':quality,'video':1,'audio':0,'vsspec':0},'down':{'vattr':{'codec':0,'width':0,'height':0},'aattr':{'codec':0,'samplerate':0,'bits':0,'chns':0}}})
+ def wait_for_keyframe(self):
+  deadline=time.monotonic()+FIRST_FRAME_TIMEOUT
+  control=deque(maxlen=16)
+  while time.monotonic()<deadline:
+   packet=self.receive(deadline)
+   kind,data=packet
+   if kind=='rpc':
+    if data.get('method_id')==197123 and (data.get('result') or {}).get('code')!=1000:
+     raise RuntimeError('Camera rejected video subscription')
+    control.append(packet)
+   elif kind=='media' and data['codec']==1:
+    self.sock.settimeout(STREAM_TIMEOUT)
+    control.append(packet)
+    return control
+  raise TimeoutError('No camera keyframe before the startup deadline')
  def start(self,quality=1):
   self.authorize();self.phase='relay discovery';self.refresh_relays()
-  self.phase='relay'
+  empty_tunnels=0
   for relay in self.relay_candidates():
+   self.phase='relay'
    try:
-    self.connect(relay);break
+    self.connect(relay)
+    self.phase='video startup'
+    started=time.monotonic()
+    self.subscribe(quality)
+    self._startup_packets.extend(self.wait_for_keyframe())
    except (OSError,RuntimeError,ValueError) as e:
     self.close();self.cool_down_relay(relay)
-    LOG.warning('Relay %s attempt failed: %s; trying next address',relay['ip'],type(e).__name__)
-  else:raise RuntimeError('No cloud video relay available')
-  self.phase='video'
-  self.rpc(197122,{'up':{'quality':quality,'video':1,'audio':0,'vsspec':0},'down':{'vattr':{'codec':0,'width':0,'height':0},'aattr':{'codec':0,'samplerate':0,'bits':0,'chns':0}}})
+    LOG.warning('Relay %s failed during %s: %s',relay['ip'],self.phase,type(e).__name__)
+    if self.phase=='video startup':
+     empty_tunnels+=1
+     if empty_tunnels>=2:break
+    continue
+   self.c.setdefault('_verified_relays',set()).add(self.relay_identity(relay))
+   self.phase='video'
+   LOG.info('First camera keyframe on relay %s after %.2fs',relay['ip'],time.monotonic()-started)
+   return
+  if empty_tunnels:
+   self.phase='video startup'
+   raise RuntimeError('No usable video from the cloud relays')
+  raise RuntimeError('No cloud video relay available')
  def capture(self,path,seconds,quality):
   self.start(quality)
   start=time.monotonic();heartbeat=start;first=None;last=None;frames=0;waiting_i=True;rpc_codes=[]

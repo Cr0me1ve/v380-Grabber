@@ -1,5 +1,5 @@
 """Offline checks for endpoint fallback and cache preservation."""
-import base64,json,unittest
+import base64,json,socket,unittest
 from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
@@ -33,13 +33,37 @@ class FailoverTests(unittest.TestCase):
   self.assertEqual(hosts,['preferred.invalid','dispatch.av380.net']);self.assertEqual(c.c['relays'],[cached,fresh])
  def test_relay_failure_tries_backup_and_cools_failed_address(self):
   first={'ip':'192.0.2.1'};second={'ip':'192.0.2.2'};c=Client({'relays':[first,second]});attempts=[]
-  c.authorize=lambda:None;c.refresh_relays=lambda:None;c.rpc=lambda *a:None
+  c.authorize=lambda:None;c.refresh_relays=lambda:None;c.subscribe=lambda quality:None
+  c.wait_for_keyframe=lambda:[('media',{'codec':1})]
   def connect(relay):
    attempts.append(relay)
    if relay==first:raise OSError('connection reset')
   c.connect=connect;c.start()
   self.assertEqual(attempts,[first,second])
   self.assertEqual(c.relay_candidates(),[second,first])
+ def test_open_relay_without_video_tries_the_next_one_with_the_same_authorization(self):
+  relays=[{'ip':f'192.0.2.{i}'} for i in range(1,4)]
+  client=Client({'relays':relays})
+  keyframe=('media',{'codec':1,'payload':b'fake-keyframe'})
+  with (
+   patch.object(client,'authorize') as authorize,
+   patch.object(client,'refresh_relays'),
+   patch.object(client,'connect') as connect,
+   patch.object(client,'subscribe'),
+   patch.object(client,'wait_for_keyframe',side_effect=[TimeoutError(),[keyframe]]),
+  ):
+   client.start()
+  authorize.assert_called_once()
+  self.assertEqual([call.args[0] for call in connect.call_args_list],relays[:2])
+  self.assertEqual(client.receive(),keyframe)
+  self.assertEqual(client.relay_candidates(),[relays[1],relays[2],relays[0]])
+ def test_partial_packet_respects_the_first_frame_deadline(self):
+  client=Client({})
+  receiving,writing=socket.socketpair()
+  with receiving,writing,patch('direct_client.FIRST_FRAME_TIMEOUT',.03):
+   client.sock=receiving
+   writing.sendall(b'short')
+   with self.assertRaises(TimeoutError):client.wait_for_keyframe()
  def test_replicas_prefer_different_relays_from_the_same_pool(self):
   relays=[{'ip':f'192.0.2.{i}'} for i in range(1,4)]
   config={'relays':relays}

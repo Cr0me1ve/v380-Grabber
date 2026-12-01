@@ -81,10 +81,12 @@ class Source:
      proc.stdin.write(data['payload']);proc.stdin.flush()
     if not self.stop.is_set():raise RuntimeError('Decoder stream ended')
    except Exception as e:
-    if client:client.mark_failure()
+    if client and not dead.is_set():client.mark_failure()
     phase=client.phase if client else 'startup'
     LOG.warning('Camera connection interrupted during %s: %s %s',phase,type(e).__name__,str(e)[:120])
-    self.invalidate('account login required' if isinstance(e,CameraLoginRequired) else 'camera connection interrupted')
+    reason={'controller':'camera controller unavailable','relay':'cloud relay unavailable',
+            'video startup':'cloud relay delivered no video'}.get(phase,'camera connection interrupted')
+    self.invalidate('account login required' if isinstance(e,CameraLoginRequired) else reason)
    finally:
     if client:client.close()
     self.client=None
