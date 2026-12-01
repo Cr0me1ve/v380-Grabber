@@ -9,9 +9,17 @@ from unittest.mock import patch
 import nvr_config
 import nvr_worker
 from runtime.queue_movie import queue_movie
+from runtime.recover_archive import usable_ranges
 
 
 class MotionMovieTests(unittest.TestCase):
+    def test_partial_archive_keeps_moving_camera_ranges(self):
+        frames = [bytes([index]) for index in range(10)]
+        samples = [None] * 26 + frames + [None] + [b"\x00"] * 10 + [None] + frames + [None] * 3
+
+        self.assertEqual(usable_ranges(samples), [(26, 36), (48, 58)])
+        self.assertEqual(usable_ranges([None] * 30 + frames[:9]), [])
+
     def test_completed_movies_queue_each_chunk_and_short_tail_without_duplicates(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -73,6 +81,35 @@ class MotionMovieTests(unittest.TestCase):
             job = json.loads(path.read_text())
             self.assertTrue(job["captured"])
             self.assertEqual(job["duration"], 12.5)
+
+    def test_closed_movie_waits_for_archive_and_sends_recovered_footage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            spool = root / "recordings/.telegram-spool"
+            spool.mkdir(parents=True)
+            relative = "2026-11-27/19-00-00.mp4"
+            movie = root / "recordings/camera" / relative
+            job = dict(id="b" * 32, created=time.time(), archive_source=relative, archive_offset=0)
+            runtime = SimpleNamespace(data=root, settings=lambda: {"archive_subdir": "camera", "reserve_gb": 0.5})
+            usage = SimpleNamespace(free=4 * 1024**3)
+            with (
+                patch.object(nvr_worker, "SPOOL", spool),
+                patch.object(nvr_worker, "RUNTIME", runtime),
+                patch.object(nvr_worker.shutil, "disk_usage", return_value=usage),
+                patch.object(nvr_worker, "export_movie", return_value={"duration": 23.8, "trimmed": True}) as export,
+                patch.object(nvr_worker, "notify_failed_capture") as notify,
+            ):
+                video = spool / (job["id"] + ".mp4")
+                nvr_worker.capture_closed_movie(job, video)
+                self.assertGreater(job["next_try"], job["created"])
+                export.assert_not_called()
+                movie.parent.mkdir(parents=True)
+                movie.touch()
+                nvr_worker.capture_closed_movie(job, video)
+                self.assertTrue(job["captured"])
+                self.assertTrue(job["recovered"])
+                self.assertEqual(job["duration"], 23.8)
+                notify.assert_not_called()
 
     def test_existing_camera_config_switches_hooks_and_keeps_custom_settings(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(nvr_config, "DATA", Path(temp)):

@@ -63,7 +63,7 @@ def export_movie(job, relative, offset=0):
  inside='/var/lib/motioneye/'+RUNTIME.settings()['archive_subdir']+'/'+relative
  seconds=job.get('requested_duration',30)
  r=subprocess.run(['docker','exec','v380-grabber-motioneye-1','python3','/helpers/recover_archive.py',
-                   job['id'],inside,str(seconds),str(offset)],capture_output=True,text=True,timeout=max(45,seconds+15))
+                   job['id'],inside,str(seconds),str(offset)],capture_output=True,text=True,timeout=max(90,seconds*2+30))
  if r.returncode==3:raise EmptyFootage('Empty archived scene')
  if r.returncode==4:return None
  if r.returncode:raise RuntimeError('Archive export helper failed: '+r.stderr.strip().split('\n')[-1][:160])
@@ -75,13 +75,22 @@ def capture_closed_movie(job, video):
  if not video.exists() and shutil.disk_usage(SPOOL).free<float(RUNTIME.settings()['reserve_gb'])*1024**3+20*1024**2:
   raise RuntimeError('Disk reserve reached')
  root=RUNTIME.data/'recordings'/RUNTIME.settings()['archive_subdir']
- result=export_movie(job,relative,job['archive_offset']) if (root/relative).is_file() else None
+ if not (root/relative).is_file():
+  now=time.time()
+  if now-job['created']<600:
+   job['next_try']=now+5
+  else:
+   job.update(done=True,failed=True,skipped='archive file missing')
+   notify_failed_capture(job)
+  return
+ result=export_movie(job,relative,job['archive_offset'])
  if result:
   job.update(duration=result['duration'],captured=True,archive=relative)
+  if result.get('trimmed'):job['recovered']=True
   log('Prepared motion movie clip '+job['id'])
  else:
-  job.update(done=True,failed=True,skipped='no validated recording available')
-  notify_failed_capture(job)
+  job.update(done=True,skipped='no verified camera footage')
+  log('Skipped motion movie without verified camera footage '+job['id'])
 
 def notify_failed_capture(job):
  moment=datetime.datetime.fromtimestamp(job['created'],ZoneInfo(RUNTIME.settings()['timezone'])).strftime('%H:%M:%S')
@@ -104,7 +113,8 @@ def recover_archive(job):
   code="from pathlib import Path;import os,sys;opened=False;\nfor p in Path('/proc').glob('[0-9]*/fd/*'):\n try:\n  if os.readlink(p)==sys.argv[1]:opened=True;break\n except OSError:pass\nprint('OPEN' if opened else 'CLOSED')"
   r=subprocess.run(['docker','exec','v380-grabber-motioneye-1','python3','-c',code,inside],capture_output=True,text=True,timeout=6)
   if r.returncode or r.stdout.strip()!='CLOSED':continue
-  result=export_movie(job,relative)
+  try:result=export_movie(job,relative)
+  except EmptyFootage:result=None
   if result is None:
    job['archive_rejected']={'path':relative,'mtime':archive.stat().st_mtime};continue
   return result
