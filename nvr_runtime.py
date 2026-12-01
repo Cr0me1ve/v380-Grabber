@@ -131,6 +131,8 @@ class ReceiverManager:
     if subprocess.run(['systemctl','is-active','--quiet','docker.service']).returncode:
      subprocess.run(['systemctl','start','docker.service'],capture_output=True,timeout=45)
     names=[cfg.SELECTOR,cfg.MOTIONEYE]+[cfg.PROJECT+'-receiver-'+str(i) for i in range(1,self.runtime.settings()['receivers']+1)]
+    if self.runtime.settings()['receivers']>=3 and os.environ.get('V380_THIRD_EGRESS'):
+     names.append(cfg.PROJECT+'-egress-1')
     failed=False
     for name in names:
      try:failed=failed or not self.runtime.worker.inspect_container(name)[0]

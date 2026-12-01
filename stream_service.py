@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Expose decoded camera frames to the existing redundant NVR selector."""
-import argparse,collections,http.server,json,logging,os,random,signal,socket,subprocess,threading,time,uuid
+import argparse,collections,http.server,json,logging,os,random,signal,socket,subprocess,threading,time,urllib.request,uuid
 from pathlib import Path
 from direct_client import CameraLoginRequired,Client
+from v380_transport import SocksEgress
 LOG=logging.getLogger('v380-source')
 MJPEG_IDLE_TIMEOUT=6
 
@@ -19,13 +20,27 @@ class Source:
  def __init__(self,credentials,quality,replica_index=1):
   self.credentials=credentials;self.config=json.loads(Path(credentials).read_text());self.quality=quality;self.lock=threading.Condition();self.boot=uuid.uuid4().hex;self.epoch=0;self.seq=0;self.jpeg=None;self.frame_at=0.;self.camera_at=0.;self.camera_stamp=None;self.camera_ticks=0;self.live_at=0.;self.connected=False;self.reason='starting';self.stop=threading.Event();self.times=collections.deque(maxlen=90);self.attrs={};self.decoder=None;self.client=None;self.decoder_at=0.
   self.replica_index=replica_index;self.attempt_at=time.monotonic()
+  proxy=os.environ.get('V380_THIRD_EGRESS')
+  self.egress=SocksEgress.parse(proxy) if proxy and replica_index==3 else None
+  self.coordinate_relays=bool(proxy)
+ def occupied_relays(self):
+  try:
+   with urllib.request.urlopen('http://v380-source:8081/health.json',timeout=.6) as response:
+    state=json.load(response)
+   own='receiver'+str(self.replica_index)
+   return {b['relay_host'] for b in state.get('backends',[])
+           if b.get('eligible') and b.get('relay_host') and b.get('name')!=own}
+  except (OSError,ValueError,TypeError):
+   return set()
  def status(self):
   now=time.monotonic();healthy=self.connected and self.jpeg is not None and now-self.frame_at<2 and now-self.camera_at<2
   fps=(len(self.times)-1)/(self.times[-1]-self.times[0]) if len(self.times)>1 else 0
   client=self.client
+  relay=client.active_relay if client else None
   return {'healthy':bool(healthy),'fps':round(fps,2),'age':round(now-self.camera_at,2) if self.camera_at else 999999,'generation':self.boot+':'+str(self.epoch),'reason':'ok' if healthy else self.reason if not self.connected else 'decoder or camera frames stalled','timestamp_present':bool(healthy),'clock_ticks':self.camera_ticks,'clock_match_score':0,'window_valid':bool(healthy),'healthy_for':round(now-self.live_at,2) if healthy and self.live_at else 0,'transport':'authenticated V380 Neo TCP','timestamp_source':'camera media header','width':640,'height':360,'camera_attributes':self.attrs,
           'replica_index':self.replica_index,'connection_phase':client.phase if client else 'retry wait',
-          'attempt_age':round(now-self.attempt_at,2),'media_peer':client.media_host if client else None}
+          'attempt_age':round(now-self.attempt_at,2),'media_peer':client.media_host if client else None,
+          'relay_host':relay['ip'] if relay else None,'egress':'alternate' if self.egress is not None else 'direct'}
  def invalidate(self,reason):
   with self.lock:
    if self.connected or self.jpeg is not None:self.epoch+=1
@@ -68,7 +83,9 @@ class Source:
       LOG.info('Camera session could not be resumed (%s); opening a fresh session',type(error).__name__)
       client=None
     if client is None:
-     client=Client(self.config,self.replica_index);self.client=client;client.start(self.quality)
+     client=Client(self.config,self.replica_index,egress=self.egress,
+                   occupied_relays=self.occupied_relays if self.coordinate_relays else None)
+     self.client=client;client.start(self.quality)
     ff='/usr/bin/ffmpeg'
     if not Path(ff).exists():raise RuntimeError('FFmpeg is not installed at /usr/bin/ffmpeg')
     env=os.environ.copy()
@@ -146,7 +163,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   except (BrokenPipeError,ConnectionResetError):pass
 if __name__=='__main__':
  p=argparse.ArgumentParser();p.add_argument('--credentials',required=True);p.add_argument('--quality',type=int,default=1);p.add_argument('--port',type=int,default=8081);p.add_argument('--replica-index',type=int,choices=range(1,5));a=p.parse_args();logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s');source=Source(a.credentials,a.quality,a.replica_index or detect_replica_index())
- LOG.info('Receiver slot %s started',source.replica_index)
+ LOG.info('Receiver slot %s started with %s egress',source.replica_index,'alternate' if source.egress is not None else 'direct')
  server=http.server.ThreadingHTTPServer(('0.0.0.0',a.port),Handler);server.source=source
  worker=threading.Thread(target=source.run,daemon=True);worker.start()
  def shutdown(signum,frame):

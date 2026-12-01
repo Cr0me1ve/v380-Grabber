@@ -34,6 +34,20 @@ Then open `http://127.0.0.1:8765` locally. Replace `USER` and `SERVER` with your
 
 The selector exposes `http://127.0.0.1:8081/health.json`, `/snapshot.jpg`, `/video.mjpg`, and event-buffer endpoints. These ports are bound to loopback. The MotionEye interface is the supported browser UI.
 
+### Optional alternate network for receiver 3
+
+The `alternate-egress` Compose profile can send the third receiver's V380 connections through an SSH SOCKS tunnel to a server you control. The tunnel resolves the vendor's regional hostnames on that server. The first two receivers retain their direct path. When possible, the receivers prefer a relay that is not already carrying a peer's stream.
+
+Provision a dedicated SSH forwarding key on the other server, restricted to the required V380 destinations. Store the key as `secrets/egress/id_ed25519` with mode 0600, readable by container UID 1000. Place the independently verified server host key in `secrets/egress/known_hosts`. Add these values to the local `.env` file, using your own server:
+
+```dotenv
+COMPOSE_PROFILES=alternate-egress
+V380_EGRESS_SSH_TARGET=v380-egress@your-server.example
+V380_THIRD_EGRESS=egress:1080
+```
+
+Build the images, restart the service, and set `/receivers 3` in Telegram. The tunnel has no published port. Camera credentials stay in the local NVR data directory. An alternate route can cover network or relay failures, but it still requires the camera to send video to V380.
+
 ## Telegram settings
 
 Send `/settings` to see the current configuration. Settings are saved locally and take effect through the running stack.

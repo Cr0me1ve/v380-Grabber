@@ -53,16 +53,21 @@ def decode_media(body,key):
  return {'kind':h[0],'codec':codec,'frame_id':struct.unpack_from('<I',h,2)[0],'timestamp_ms':struct.unpack_from('<Q',h,10)[0],'payload':bytes(media[:size])}
 
 class Client:
- def __init__(self,config,replica_index=1):
+ def __init__(self,config,replica_index=1,*,egress=None,occupied_relays=None):
   self.c=config;self.replica_index=replica_index;self.sock=None;self.key=None;self.sid=None
   self.counter=secrets.randbelow(256);self.active_relay=None;self.media_host=None;self.phase='controller'
   self._startup_packets=deque()
+  self.egress=egress
+  self.occupied_relays=occupied_relays
+ def http_connection(self,host,port,timeout):
+  connection=http.client.HTTPConnection(host,port,timeout=timeout)
+  return self.egress.attach(connection) if self.egress is not None else connection
  def post(self,host,port,path,obj,host_header=None):
   raw=compact(obj);stamp=str(obj['timestamp']).encode();first=hashlib.md5(raw+stamp).hexdigest()
   signature=hashlib.md5((first+self.c['signature_suffix']).encode()).hexdigest()
   headers={'Content-Type':'application/json','Connection':'close','Signature':signature,'User-Agent':self.c.get('secret_headers',{}).get('user-agent','V380Direct/1')}
   if host_header:headers['Host']=host_header
-  conn=http.client.HTTPConnection(host,port,timeout=self.c.get('request_timeout',4))
+  conn=self.http_connection(host,port,self.c.get('request_timeout',4))
   try:
    conn.request('POST',path,raw,headers);response=conn.getresponse()
    if response.status!=200:raise CloudHTTPError('Cloud HTTP status '+str(response.status))
@@ -77,10 +82,15 @@ class Client:
   signature=bytes(a^b for a,b in zip(hashlib.md5(public).digest(),hashlib.md5(peer).digest()));now=int(time.time())
   body={'mr':{'params':{'access_token':self.c['token'],'device_id':self.c['device_id']}},'tr':{'id':secrets.randbits(32),'method_id':196866,'chn':0,'ts':now,'params':{'cKM':base64.b64encode(public).decode(),'dS':base64.b64encode(signature).decode()}},'timestamp':now}
   hosts=[self.c.get('secret_ip')]+self.c.get('secret_ips',[])
-  for name in [self.c['secret_host'].split(':')[0]]+self.c.get('secret_hosts',[]):
-   try:hosts.extend(x[4][0] for x in socket.getaddrinfo(name,80,socket.AF_INET,socket.SOCK_STREAM))
-   except OSError:pass
-  hosts=list(dict.fromkeys(x for x in hosts if x))[:8];result=None;tr=None;camera_code=None
+  names=[self.c['secret_host'].split(':')[0]]+self.c.get('secret_hosts',[])
+  if self.egress is not None:
+   hosts=names+hosts  # Resolve the regional controller from the alternate server.
+  else:
+   for name in names:
+    try:hosts.extend(x[4][0] for x in socket.getaddrinfo(name,80,socket.AF_INET,socket.SOCK_STREAM))
+    except OSError:pass
+  hosts=list(dict.fromkeys(x for x in hosts if x))[:8]
+  result=None;tr=None;camera_code=None;missing_device=None
   for host in hosts:
    try:
     candidate=self.post(host,80,self.c['secret_path'],body,self.c['secret_host'])
@@ -91,13 +101,15 @@ class Client:
     if answer.get('data',{}).get('secure')!=2:raise RuntimeError('Unsupported camera encryption mode')
     result=candidate;tr=answer;self.c['secret_ip']=host;break
    except CloudAPIError as e:
-    if e.code not in [1012,1005,1006]:raise
+    if e.code==1009:missing_device=e
+    elif e.code not in [1012,1005,1006]:raise
     LOG.info('Controller %s unavailable: %s; trying another address',host,e)
    except (OSError,http.client.HTTPException,CloudHTTPError,ValueError) as e:
     detail=str(e) if isinstance(e,CloudHTTPError) else type(e).__name__
     LOG.info('Controller %s request failed: %s; trying another address',host,detail)
   if result is None:
    if camera_code is not None:raise CameraAPIError(camera_code)
+   if missing_device is not None:raise missing_device
    raise RuntimeError('No controller could reach this camera')
   self.sid=tr['data']['sid'];self.key=private.exchange(X25519PublicKey.from_public_bytes(peer));LOG.info('Camera session authorized')
  def authorize(self):
@@ -116,7 +128,8 @@ class Client:
   if time.monotonic()<self.c.get('_account_check_after',0):return
   from account_auth import AccountError,AccountSessionRejected,list_cameras
   self.c['_account_check_after']=time.monotonic()+120
-  try:list_cameras(self.c['token'])
+  transport={'egress':self.egress} if self.egress is not None else {}
+  try:list_cameras(self.c['token'],**transport)
   except AccountSessionRejected:
    self.c['_session_rejected']=True
    raise CameraLoginRequired('V380 account login required') from None
@@ -132,7 +145,8 @@ class Client:
    self.c['_key_refresh_after']=now+30
    from account_auth import AccountError,AccountSessionRejected,refresh_public_key
    LOG.info('Refreshing camera public key through the cloud API')
-   try:self.c['device_public_key']=refresh_public_key(self.c['token'],self.c['device_id'])
+   transport={'egress':self.egress} if self.egress is not None else {}
+   try:self.c['device_public_key']=refresh_public_key(self.c['token'],self.c['device_id'],**transport)
    except AccountSessionRejected:
     self.c.update(_session_rejected=True,_account_check_after=time.monotonic()+120)
     raise CameraLoginRequired('V380 account login required') from None
@@ -147,7 +161,7 @@ class Client:
   cached=self.c.get('relays',[]);fresh=[]
   hosts=list(dict.fromkeys([self.c.get('dispatch_host','dispatch.av380.net')]+self.c.get('dispatch_hosts',[])+['dispatch.av380.net','dispa1.av380.net']))[:4]
   for host in hosts:
-   conn=http.client.HTTPConnection(host,self.c.get('dispatch_port',8001),timeout=3)
+   conn=self.http_connection(host,self.c.get('dispatch_port',8001),timeout=3)
    try:
     conn.request('POST','/api/v1/get_stream_server',compact(body),{'Content-Type':'application/json','Connection':'close'});response=conn.getresponse();result=json.loads(response.read(65536))
     if result.get('code')==2000 and isinstance(result.get('data'),list) and result['data']:
@@ -170,12 +184,13 @@ class Client:
   return answer
  def connect(self,relay):
   channel=self.allocate(relay);host=channel.get('app_trs_ip') or channel['trs_ip'];port=int(channel.get('app_trs_port') or channel['trs_port'])
-  self.sock=socket.create_connection((host,port),timeout=4);self.sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);self.sock.settimeout(STREAM_TIMEOUT)
+  connector=self.egress.connect if self.egress is not None else socket.create_connection
+  self.sock=connector((host,port),timeout=4);self.sock.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1);self.sock.settimeout(STREAM_TIMEOUT)
   hello=bytearray(1500);struct.pack_into('<III',hello,0,1100,self.c['device_id'],int(channel['channel_handle']));self.sock.sendall(hello);reply=exact(self.sock,64)
   cmd,code=struct.unpack_from('<II',reply)
   if cmd!=1101 or code!=1000:raise RuntimeError('Relay channel code '+str(code))
   self.active_relay=relay
-  self.media_host=self.sock.getpeername()[0]
+  self.media_host=host if self.egress is not None else self.sock.getpeername()[0]
   LOG.info('Cloud video transport connected via relay %s, media peer %s',relay['ip'],self.media_host)
  def rpc(self,method,params):
   obj={'id':secrets.randbits(32),'chn':0,'method_id':method,'ts':int(time.time()),'params':params};body=encrypt(compact(obj),self.key);self.counter=(self.counter+1)&255
@@ -214,9 +229,10 @@ class Client:
   # Keep the dispatch order stable so replicas keep separate first choices.
   choices=relays[offset:]+relays[:offset]
   cooldowns=self.c.get('_relay_cooldowns',{});verified=self.c.get('_verified_relays',set());now=time.monotonic()
+  occupied=self.occupied_relays() if self.occupied_relays is not None else set()
   def rank(relay):
    identity=self.relay_identity(relay);until=cooldowns.get(identity,0)
-   return (until>now,until if until>now else 0,identity not in verified)
+   return (until>now,relay['ip'] in occupied,until if until>now else 0,identity not in verified)
   return sorted(choices,key=rank)
  def subscribe(self,quality):
   self.rpc(197122,{'up':{'quality':quality,'video':1,'audio':0,'vsspec':0},'down':{'vattr':{'codec':0,'width':0,'height':0},'aattr':{'codec':0,'samplerate':0,'bits':0,'chns':0}}})

@@ -102,6 +102,8 @@ def backend_status(backend, now):
          'clock_age':round(h.get('age',0)+now-backend['health_at'],2) if backend['health_at'] else None,
          'frame_age':round(now-backend['frame_at'],2) if backend['frame_at'] else None,
          'generation':backend['generation'],'media_peer':h.get('media_peer') if reachable else None,
+         'relay_host':h.get('relay_host') if reachable else None,
+         'egress':h.get('egress') if reachable else None,
          'connection_phase':h.get('connection_phase') if reachable else None,
          'attempt_age':h.get('attempt_age') if reachable else None}
 

@@ -1,10 +1,12 @@
 """Offline checks for endpoint fallback and cache preservation."""
-import base64,json,socket,unittest
-from unittest.mock import patch
+import base64,http.client,json,socket,sys,unittest
+from types import SimpleNamespace
+from unittest.mock import Mock,patch
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
 from account_auth import AccountSessionRejected
 from direct_client import Client,CloudAPIError,CloudHTTPError,CameraAPIError,CameraLoginRequired
+from v380_transport import SocksEgress
 
 class FailoverTests(unittest.TestCase):
  def test_controller_falls_back_from_offline_and_remembers_success(self):
@@ -78,6 +80,31 @@ class FailoverTests(unittest.TestCase):
   config={'relays':relays}
   self.assertEqual([Client(config,i).relay_candidates()[0] for i in range(1,5)],
                    [*relays,relays[0]])
+ def test_occupied_relay_is_a_fallback_when_another_is_available(self):
+  relays=[{'ip':f'192.0.2.{i}'} for i in range(1,4)]
+  c=Client({'relays':relays},3,occupied_relays=lambda:{relays[2]['ip'],relays[0]['ip']})
+  self.assertEqual(c.relay_candidates(),[relays[1],relays[2],relays[0]])
+ def test_regional_controller_hostname_is_tried_through_egress_before_cached_ip(self):
+  peer=X25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
+  config={'device_public_key':base64.b64encode(peer).decode(),'token':'0'*64,'device_id':1,
+          'secret_ip':'192.0.2.1','secret_host':'example.invalid','secret_path':'/exch'}
+  c=Client(config,3,egress=SocksEgress('proxy.invalid',1080))
+  result={'code':1000,'tr':{'result':{'code':1000},'data':{'secure':2,'sid':1}}}
+  with (
+   patch('direct_client.socket.getaddrinfo',side_effect=AssertionError('Resolved the controller locally')),
+   patch.object(c,'post',side_effect=[CloudAPIError(1009),result]) as post,
+  ):
+   c.authorize()
+  self.assertEqual([call.args[0] for call in post.call_args_list],['example.invalid','192.0.2.1'])
+ def test_egress_wraps_tls_connection_without_direct_fallback(self):
+  route=SocksEgress.parse('proxy.invalid:1080')
+  connection=route.attach(http.client.HTTPSConnection('remote.invalid'))
+  create=Mock(side_effect=TimeoutError('synthetic proxy failure'))
+  with patch.dict(sys.modules,{'socks':SimpleNamespace(SOCKS5=5,create_connection=create)}):
+   with self.assertRaises(TimeoutError):connection.connect()
+  self.assertEqual(create.call_args.args[0],('remote.invalid',443))
+  self.assertTrue(create.call_args.kwargs['proxy_rdns'])
+  self.assertEqual(create.call_args.kwargs['proxy_addr'],'proxy.invalid')
  def test_http_redirect_does_not_prevent_controller_fallback(self):
   peer=X25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
   c=Client({'device_public_key':base64.b64encode(peer).decode(),'token':'0'*64,'device_id':1,'secret_ip':'192.0.2.1','secret_ips':['192.0.2.2'],'secret_host':'example.invalid','secret_path':'/exch'})

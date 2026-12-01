@@ -25,8 +25,10 @@ class AccountSessionRejected(AccountError):
     """The account service declined the supplied session."""
 
 
-def _request(host, port, path, body, *, secure=False, form=False):
+def _request(host, port, path, body, *, secure=False, form=False, egress=None):
     connection = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(host, port, timeout=8)
+    if egress is not None:
+        egress.attach(connection)
     try:
         payload = urlencode(body).encode() if form else json.dumps(body, separators=(',', ':')).encode()
         content_type = 'application/x-www-form-urlencoded' if form else 'application/json'
@@ -50,27 +52,27 @@ def _request(host, port, path, body, *, secure=False, form=False):
         connection.close()
 
 
-def _account_request(path, fields):
+def _account_request(path, fields, **transport):
     fields = dict(fields, timestamp=str(int(time.time())))
     material = '&'.join(k + '=' + str(v) for k, v in sorted(fields.items()))
     fields['sign'] = hashlib.md5((material + ACCOUNT_SIGNATURE_SUFFIX).encode()).hexdigest()
     endpoint = urlsplit(ACCOUNT_BASE_URL)
-    return _request(endpoint.hostname, endpoint.port or 80, path, fields)
+    return _request(endpoint.hostname, endpoint.port or 80, path, fields, **transport)
 
 
-def _papi_request(path, fields):
+def _papi_request(path, fields, **transport):
     fields = dict(fields, timestamp=str(int(time.time())))
     material = '&'.join(k + '=' + str(v) for k, v in sorted(fields.items()))
     fields['sign'] = hashlib.md5((material + ACCOUNT_SIGNATURE_SUFFIX).encode()).hexdigest()
-    return _request('papi.av380.net', 443, path, fields, secure=True, form=True)
+    return _request('papi.av380.net', 443, path, fields, secure=True, form=True, **transport)
 
 
-def refresh_public_key(token, device_id):
+def refresh_public_key(token, device_id, **transport):
     """Refresh a camera's current public key through the native HTTPS endpoint."""
     if not isinstance(device_id, int) or not 0 < device_id <= 0xffffffff:
         raise AccountError('Invalid camera identifier')
     result = _check(_papi_request('/device/renew-public-key',
-                    {'accesstoken': _token(token), 'deviceid': str(device_id)}))
+                    {'accesstoken': _token(token), 'deviceid': str(device_id)}, **transport))
     key = result.get('public_key')
     try:
         if not isinstance(key, str) or len(base64.b64decode(key, validate=True)) != 32:
@@ -125,10 +127,10 @@ def poll_qr(session):
     raise AccountError('Unexpected QR login state')
 
 
-def list_cameras(token):
+def list_cameras(token, **transport):
     """Return authorized device metadata, including its public X25519 key."""
     result = _check(_account_request('/device/list', {'accesstoken': _token(token),
-                      'type': 'all', 'updatetimestamp': '0'}))
+                      'type': 'all', 'updatetimestamp': '0'}, **transport))
     devices = result.get('data')
     if not isinstance(devices, list):
         raise AccountError('Account did not return a camera list')

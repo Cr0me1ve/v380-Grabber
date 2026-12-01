@@ -1,10 +1,12 @@
 **
 !Dockerfile
 !Dockerfile.motioneye
+!Dockerfile.egress
 !requirements.txt
 !account_auth.py
 !interop_constants.py
 !direct_client.py
 !stream_service.py
+!v380_transport.py
 !runtime/
 !runtime/*.py

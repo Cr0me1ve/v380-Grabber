@@ -22,6 +22,10 @@ services:
     <<: *runtime
     entrypoint: [python3, /app/stream_service.py]
     command: [--credentials, /run/secrets/camera.json, --port, '8081']
+    environment:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+      V380_THIRD_EGRESS: ${V380_THIRD_EGRESS:-}
     volumes:
       - ${V380_DATA_DIR:-./data}/cameras/camera-1.json:/run/secrets/camera.json:ro
     networks: [camera]
@@ -35,6 +39,56 @@ services:
       timeout: 4s
       retries: 3
       start_period: 30s
+  egress:
+    profiles: [alternate-egress]
+    image: v380-grabber-egress:${V380_REVISION:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.egress
+      args:
+        V380_REVISION: ${V380_REVISION:-local}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 48m
+    cpus: 0.2
+    pids_limit: 24
+    command:
+      - -NT
+      - -F
+      - /dev/null
+      - -o
+      - BatchMode=yes
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - UserKnownHostsFile=/run/egress/known_hosts
+      - -o
+      - ExitOnForwardFailure=yes
+      - -o
+      - ConnectTimeout=8
+      - -o
+      - ServerAliveInterval=10
+      - -o
+      - ServerAliveCountMax=2
+      - -D
+      - 0.0.0.0:1080
+      - -i
+      - /run/egress/id_ed25519
+      - -p
+      - ${V380_EGRESS_SSH_PORT:-22}
+      - ${V380_EGRESS_SSH_TARGET:-v380-egress@localhost}
+    volumes:
+      - ./secrets/egress/id_ed25519:/run/egress/id_ed25519:ro
+      - ./secrets/egress/known_hosts:/run/egress/known_hosts:ro
+    networks: [camera]
+    logging:
+      driver: json-file
+      options: {max-size: 1m, max-file: '2'}
   selector:
     <<: *runtime
     entrypoint: [python3, /app/runtime/source_selector.py]
