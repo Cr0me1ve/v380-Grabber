@@ -220,8 +220,8 @@ class Client:
   return sorted(choices,key=rank)
  def subscribe(self,quality):
   self.rpc(197122,{'up':{'quality':quality,'video':1,'audio':0,'vsspec':0},'down':{'vattr':{'codec':0,'width':0,'height':0},'aattr':{'codec':0,'samplerate':0,'bits':0,'chns':0}}})
- def wait_for_keyframe(self):
-  deadline=time.monotonic()+FIRST_FRAME_TIMEOUT
+ def wait_for_keyframe(self,timeout=None):
+  deadline=time.monotonic()+(FIRST_FRAME_TIMEOUT if timeout is None else timeout)
   control=deque(maxlen=16)
   while time.monotonic()<deadline:
    packet=self.receive(deadline)
@@ -235,17 +235,33 @@ class Client:
     control.append(packet)
     return control
   raise TimeoutError('No camera keyframe before the startup deadline')
+ def open_relay_video(self,relay,quality,timeout=None):
+  self.phase='relay'
+  self.connect(relay)
+  self.phase='video startup'
+  started=time.monotonic()
+  self.subscribe(quality)
+  packets=self.wait_for_keyframe() if timeout is None else self.wait_for_keyframe(timeout)
+  self._startup_packets.extend(packets)
+  self.c.setdefault('_verified_relays',set()).add(self.relay_identity(relay))
+  self.phase='video'
+  LOG.info('First camera keyframe on relay %s after %.2fs',relay['ip'],time.monotonic()-started)
+ def resume(self,quality):
+  """Try a different transport once with the camera session already granted."""
+  if self.sid is None or self.key is None:raise RuntimeError('No camera session to resume')
+  now=time.monotonic();cooldowns=self.c.get('_relay_cooldowns',{})
+  relay=next((x for x in self.relay_candidates() if cooldowns.get(self.relay_identity(x),0)<=now),None)
+  if relay is None:raise RuntimeError('No alternate relay available to resume the camera session')
+  try:self.open_relay_video(relay,quality,timeout=3)
+  except (OSError,ValueError,RuntimeError):
+   self.close();self.cool_down_relay(relay)
+   raise
  def start(self,quality=1):
   self.authorize();self.phase='relay discovery';self.refresh_relays()
   empty_tunnels=0
   for relay in self.relay_candidates():
-   self.phase='relay'
    try:
-    self.connect(relay)
-    self.phase='video startup'
-    started=time.monotonic()
-    self.subscribe(quality)
-    self._startup_packets.extend(self.wait_for_keyframe())
+    self.open_relay_video(relay,quality)
    except (OSError,RuntimeError,ValueError) as e:
     self.close();self.cool_down_relay(relay)
     LOG.warning('Relay %s failed during %s: %s',relay['ip'],self.phase,type(e).__name__)
@@ -253,9 +269,6 @@ class Client:
      empty_tunnels+=1
      if empty_tunnels>=2:break
     continue
-   self.c.setdefault('_verified_relays',set()).add(self.relay_identity(relay))
-   self.phase='video'
-   LOG.info('First camera keyframe on relay %s after %.2fs',relay['ip'],time.monotonic()-started)
    return
   if empty_tunnels:
    self.phase='video startup'

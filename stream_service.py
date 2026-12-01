@@ -4,6 +4,7 @@ import argparse,collections,http.server,json,logging,os,random,signal,socket,sub
 from pathlib import Path
 from direct_client import CameraLoginRequired,Client
 LOG=logging.getLogger('v380-source')
+MJPEG_IDLE_TIMEOUT=6
 
 def detect_replica_index():
  try:address=socket.gethostbyname(socket.gethostname())
@@ -53,12 +54,21 @@ class Source:
     if self.client and self.client.sock:self.client.sock.shutdown(2)
    except OSError:pass
  def run(self):
-  backoff=1
+  backoff=1;resume_client=None;resume_after=0
   while not self.stop.is_set():
    proc=None;reader=None;client=None;dead=threading.Event();beg=time.monotonic()
    self.attempt_at=beg
    try:
-    client=Client(self.config,self.replica_index);self.client=client;client.start(self.quality)
+    if resume_client is not None:
+     client=resume_client;resume_client=None;self.client=client
+     try:
+      client.resume(self.quality)
+      LOG.info('Camera session resumed on another relay')
+     except (OSError,RuntimeError,ValueError) as error:
+      LOG.info('Camera session could not be resumed (%s); opening a fresh session',type(error).__name__)
+      client=None
+    if client is None:
+     client=Client(self.config,self.replica_index);self.client=client;client.start(self.quality)
     ff='/usr/bin/ffmpeg'
     if not Path(ff).exists():raise RuntimeError('FFmpeg is not installed at /usr/bin/ffmpeg')
     env=os.environ.copy()
@@ -83,6 +93,9 @@ class Source:
    except Exception as e:
     if client and not dead.is_set():client.mark_failure()
     phase=client.phase if client else 'startup'
+    if (client and phase=='video' and self.live_at and not dead.is_set()
+        and isinstance(e,OSError|EOFError) and self.replica_index%2==0 and time.monotonic()>=resume_after):
+     resume_client=client;resume_after=time.monotonic()+30
     LOG.warning('Camera connection interrupted during %s: %s %s',phase,type(e).__name__,str(e)[:120])
     reason={'controller':'camera controller unavailable','relay':'cloud relay unavailable',
             'video startup':'cloud relay delivered no video'}.get(phase,'camera connection interrupted')
@@ -100,7 +113,7 @@ class Source:
     if reader:reader.join(timeout=3)
     self.decoder=None
    if time.monotonic()-beg>30:backoff=1
-   delay=30 if self.reason=='account login required' else backoff
+   delay=0 if resume_client is not None else (30 if self.reason=='account login required' else backoff)
    self.stop.wait(delay+random.uniform(0,.6));backoff=min(backoff*2,5)
 class Handler(http.server.BaseHTTPRequestHandler):
  def setup(self):
@@ -117,13 +130,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
   if self.path in ['/health','/snapshot.jpg']:
    raw=b'OK' if self.path=='/health' else frame;self.send_header('Content-Type','text/plain' if self.path=='/health' else 'image/jpeg');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
   self.send_header('Content-Type','multipart/x-mixed-replace; boundary=frame');self.end_headers();generation=state['generation']
+  deadline=time.monotonic()+MJPEG_IDLE_TIMEOUT
   try:
    while not source.stop.is_set():
     with source.lock:
-     source.lock.wait_for(lambda:source.seq!=seq or not source.status()['healthy'],timeout=1);state=source.status()
-     if not state['healthy'] or state['generation']!=generation:return
+     remaining=deadline-time.monotonic()
+     if remaining<=0:return
+     source.lock.wait_for(lambda:source.seq!=seq or not source.connected,timeout=remaining)
+     state=source.status()
+     if state['generation']!=generation or not source.connected or time.monotonic()>=deadline:return
+     if not state['healthy']:seq=source.seq;continue
      frame=source.jpeg;seq=source.seq
     self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '+str(len(frame)).encode()+b'\r\n\r\n'+frame+b'\r\n');self.wfile.flush()
+    deadline=time.monotonic()+MJPEG_IDLE_TIMEOUT
   except (BrokenPipeError,ConnectionResetError):pass
 if __name__=='__main__':
  p=argparse.ArgumentParser();p.add_argument('--credentials',required=True);p.add_argument('--quality',type=int,default=1);p.add_argument('--port',type=int,default=8081);p.add_argument('--replica-index',type=int,choices=range(1,5));a=p.parse_args();logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s');source=Source(a.credentials,a.quality,a.replica_index or detect_replica_index())

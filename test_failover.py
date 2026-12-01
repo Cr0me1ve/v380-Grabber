@@ -64,6 +64,15 @@ class FailoverTests(unittest.TestCase):
    client.sock=receiving
    writing.sendall(b'short')
    with self.assertRaises(TimeoutError):client.wait_for_keyframe()
+ def test_resuming_live_session_skips_previous_relay_and_preserves_authorization(self):
+  previous={'ip':'192.0.2.1'};alternate={'ip':'192.0.2.2'}
+  client=Client({'relays':[previous,alternate]})
+  client.sid=1;client.key=b'synthetic-test-key';client.active_relay=previous
+  client.mark_failure();client.close()
+  with patch.object(client,'authorize') as authorize,patch.object(client,'open_relay_video') as open_video:
+   client.resume(1)
+  authorize.assert_not_called()
+  open_video.assert_called_once_with(alternate,1,timeout=3)
  def test_replicas_prefer_different_relays_from_the_same_pool(self):
   relays=[{'ip':f'192.0.2.{i}'} for i in range(1,4)]
   config={'relays':relays}

@@ -63,6 +63,9 @@ def initialize():
   managed={line.split(' ',1)[0]:line.replace('{{duration}}',str(settings['duration']))
            for line in template if line.startswith(('on_event_start ','on_movie_end ','movie_max_time '))}
   lines=before.splitlines()
+  # Allow the MJPEG connection to remain open during the selector's short frame grace window.
+  lines=[re.sub(r'\brw_timeout\s*=\s*3000000\b','rw_timeout = 8000000',line)
+         if line.startswith('netcam_params ') else line for line in lines]
   after='\n'.join([line for line in lines if line.split(' ',1)[0] not in managed]+list(managed.values()))+'\n'
   if after!=before:
    atomic(camera,after.encode())

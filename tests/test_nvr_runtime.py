@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import http.server
 import threading
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.request import urlopen
 
 import bot as bot_module
 import nvr_config
@@ -122,6 +124,53 @@ class LoginNoticeTests(unittest.TestCase):
             self.assertEqual(payload["chat_id"], 100)
             self.assertEqual(payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"], RENEW_LOGIN)
             self.assertFalse(list(messages.glob("*.json")))
+
+
+class LiveConnectionTests(unittest.TestCase):
+    def test_selector_keeps_mjpeg_open_during_a_short_gap(self):
+        def publish(frame):
+            with source_selector.LOCK:
+                source_selector.FRAME = frame
+                source_selector.READY = frame is not None
+                source_selector.SEQ += 1
+                source_selector.LOCK.notify_all()
+
+        def next_frame(response):
+            self.assertEqual(response.readline(), b"--frame\r\n")
+            self.assertEqual(response.readline(), b"Content-Type: image/jpeg\r\n")
+            length = int(response.readline().split(b":", 1)[1])
+            self.assertEqual(response.readline(), b"\r\n")
+            frame = response.read(length)
+            self.assertEqual(response.readline(), b"\r\n")
+            return frame
+
+        with (
+            patch.object(source_selector, "READY", True),
+            patch.object(source_selector, "FRAME", b"initial"),
+            patch.object(source_selector, "SEQ", 0),
+            patch.object(source_selector, "status", side_effect=lambda: {"healthy": source_selector.READY, "generation": "sample"}),
+            patch.object(source_selector, "select"),
+            patch.object(source_selector, "MJPEG_IDLE_TIMEOUT", .4),
+            http.server.ThreadingHTTPServer(("127.0.0.1", 0), source_selector.Handler) as server,
+        ):
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{server.server_port}/video.mjpg", timeout=2) as response:
+                    publish(b"verified-one")
+                    self.assertEqual(next_frame(response), b"verified-one")
+                    publish(None)
+                    resume = threading.Timer(.08, publish, args=(b"verified-two",))
+                    resume.start()
+                    try:
+                        self.assertEqual(next_frame(response), b"verified-two")
+                        publish(None)
+                        self.assertEqual(response.read(1), b"")
+                    finally:
+                        resume.join()
+            finally:
+                server.shutdown()
+                worker.join(timeout=2)
 
 
 class DurableMotionQueueTests(unittest.TestCase):

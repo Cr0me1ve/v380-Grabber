@@ -6,6 +6,7 @@ from collections import deque
 from pathlib import Path
 LOCK=threading.Condition(); FRAME=None; SEQ=0; SELECTED=None; READY=False; LIVE_AT=0.; EPOCH=0; SWITCHES=0; BOOT=uuid.uuid4().hex;LAST_SWITCH=0.
 RING=deque();RING_BYTES=0;RING_SECONDS=12;RING_MAX_BYTES=24*1024*1024;PRE_ROLL=3;FPS=15
+MJPEG_IDLE_TIMEOUT=6
 CONFIG_PATH=Path(os.environ.get('V380_SELECTOR_CONFIG','/config/selector.json'))
 CONFIG={'receivers':2,'duration':30,'pre_roll':3};CONFIG_AT=0.
 BACKENDS=[{'name':'receiver'+str(i),'index':i,'url':'http://v380-grabber-receiver-'+str(i)+':8081','health':{},'health_at':0.,'frame':None,'frame_at':0.,'clock_at':0.,'signature':None,'ticks':0,'generation':None,'error':'starting'} for i in range(1,5)]
@@ -46,7 +47,7 @@ def backend_loop(b):
    with LOCK:b.update(streaming=False,frame=None)
    time.sleep(1);continue
   try:
-   with urllib.request.urlopen(b['url']+'/video.mjpg',timeout=3) as r:
+   with urllib.request.urlopen(b['url']+'/video.mjpg',timeout=MJPEG_IDLE_TIMEOUT+2) as r:
     buf=b''
     while enabled(b):
      data=r.read1(65536)
@@ -178,15 +179,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
    raw=('OK '+st['active_source']).encode();self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
   if self.path=='/snapshot.jpg':
    self.send_header('Content-Type','image/jpeg');self.send_header('Content-Length',str(len(frame)));self.end_headers();self.wfile.write(frame);return
-  self.send_header('Content-Type','multipart/x-mixed-replace; boundary=frame');self.end_headers();generation=st['generation']
+  self.send_header('Content-Type','multipart/x-mixed-replace; boundary=frame');self.end_headers()
+  deadline=time.monotonic()+MJPEG_IDLE_TIMEOUT
   try:
    while True:
     with LOCK:
-     LOCK.wait_for(lambda:SEQ!=seq,timeout=1);st=status()
-     if not st['healthy'] or st['generation']!=generation:return
+     remaining=deadline-time.monotonic()
+     if remaining<=0:return
+     LOCK.wait_for(lambda:SEQ!=seq,timeout=remaining)
+     if time.monotonic()>=deadline:return
+     select()
      frame=FRAME;seq=SEQ
+     if not READY or not frame:continue
     self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '+str(len(frame)).encode()+b'\r\n\r\n'+frame+b'\r\n');self.wfile.flush()
-  except (BrokenPipeError,ConnectionResetError):pass
+    deadline=time.monotonic()+MJPEG_IDLE_TIMEOUT
+  except (BrokenPipeError,ConnectionResetError,TimeoutError):pass
 
 if __name__=='__main__':
  threads=[threading.Thread(target=fn,args=(b,),daemon=True) for b in BACKENDS for fn in [backend_loop,health_loop]]+[threading.Thread(target=publish_loop,daemon=True)]

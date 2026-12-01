@@ -90,4 +90,4 @@ on_event_end /usr/local/lib/python3.13/dist-packages/motioneye/scripts/relayeven
 on_movie_end /usr/local/lib/python3.13/dist-packages/motioneye/scripts/relayevent.sh "/etc/motioneye/motioneye.conf" movie_end %t "%f"; python3 /helpers/queue_movie.py "%f"
 on_picture_save /usr/local/lib/python3.13/dist-packages/motioneye/scripts/relayevent.sh "/etc/motioneye/motioneye.conf" picture_save %t %f
 stream_authentication 
-netcam_params framerate = 15, capture_rate = 16, analyzeduration = 500000, probesize = 32768, rw_timeout = 3000000, reconnect_on_http_error = 503, reconnect_delay_max = 2, reconnect_max_retries = 2, reconnect_delay_total_max = 6
+netcam_params framerate = 15, capture_rate = 16, analyzeduration = 500000, probesize = 32768, rw_timeout = 8000000, reconnect_on_http_error = 503, reconnect_delay_max = 2, reconnect_max_retries = 2, reconnect_delay_total_max = 6
